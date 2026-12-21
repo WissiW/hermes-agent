@@ -7,13 +7,21 @@ wrappers (git/gh can block).
 """
 
 import asyncio
+import atexit
+import contextvars
 import os
 import shutil
+import threading
 import time
 import weakref
+from collections import OrderedDict
+from concurrent.futures import CancelledError as ConcurrentCancelledError
+from concurrent.futures import Future as ConcurrentFuture
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -62,9 +70,220 @@ def _git_path(path: str) -> str:
     return str(_fs_path(path))
 
 
+# Status probes run on a dedicated bounded executor so slow filesystems (such as
+# large repos over sshfs) cannot starve Python's shared default executor used by
+# the rest of the dashboard API.
+GIT_STATUS_MAX_CONCURRENT = 4
+GIT_STATUS_ROUTE_TIMEOUT_S = 5.5
+GIT_STATUS_COOLDOWN_BASE_S = 15.0
+GIT_STATUS_COOLDOWN_MAX_S = 120.0
+GIT_STATUS_COOLDOWN_MAX_ENTRIES = 128
+
+
+@dataclass
+class _StatusFlight:
+    key: str
+    future: ConcurrentFuture
+    deadline: float
+    timed_out: bool = False
+    counted_timeout: bool = False
+
+
+_status_lock = threading.Lock()
+_status_executor: Optional[ThreadPoolExecutor] = None
+_status_active_workers = 0
+_status_inflight: dict[str, _StatusFlight] = {}
+_status_cooldown: OrderedDict[str, tuple[float, int]] = OrderedDict()
+
+
+def _status_now() -> float:
+    return time.monotonic()
+
+
+def _shutdown_status_executor() -> None:
+    global _status_executor
+    executor = _status_executor
+    _status_executor = None
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _get_status_executor() -> ThreadPoolExecutor:
+    global _status_executor
+    if _status_executor is None:
+        _status_executor = ThreadPoolExecutor(
+            max_workers=GIT_STATUS_MAX_CONCURRENT,
+            thread_name_prefix="hermes-git-status",
+        )
+        atexit.register(_shutdown_status_executor)
+    return _status_executor
+
+
+def _status_key(raw_path: str) -> str:
+    """Cheap platform-aware key normalization without touching the filesystem on the event loop."""
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Path is required")
+    if "\0" in cleaned:
+        raise HTTPException(status_code=400, detail="Invalid path")
+    expanded = os.path.expanduser(cleaned)
+    if os.name == "nt":
+        normalized = expanded.replace("/", "\\")
+        if len(normalized) == 2 and normalized[1] == ":":
+            return os.path.normcase(normalized)
+        trimmed = normalized.rstrip("\\")
+        if not trimmed:
+            trimmed = "\\"
+        elif len(trimmed) == 2 and trimmed[1] == ":":
+            trimmed = trimmed + "\\"
+        return os.path.normcase(trimmed)
+    trimmed = expanded.rstrip("/")
+    return trimmed if trimmed else "/"
+
+
+def _record_timeout_locked(flight: _StatusFlight, now: float) -> None:
+    if flight.counted_timeout:
+        return
+    flight.counted_timeout = True
+    prev = _status_cooldown.get(flight.key)
+    streak = (prev[1] + 1) if prev is not None else 1
+    delay = min(GIT_STATUS_COOLDOWN_BASE_S * (2 ** min(streak - 1, 10)), GIT_STATUS_COOLDOWN_MAX_S)
+    _status_cooldown[flight.key] = (now + delay, streak)
+    _status_cooldown.move_to_end(flight.key)
+    while len(_status_cooldown) > GIT_STATUS_COOLDOWN_MAX_ENTRIES:
+        _status_cooldown.popitem(last=False)
+
+
+def _reset_git_status_state() -> None:
+    """Reset module-level status cooldown and flight tracking (for tests)."""
+    global _status_active_workers
+    with _status_lock:
+        _status_inflight.clear()
+        _status_cooldown.clear()
+        _status_active_workers = 0
+
+
+def _on_status_flight_done(flight: _StatusFlight) -> None:
+    global _status_active_workers
+    try:
+        exc = flight.future.exception()
+    except ConcurrentCancelledError:
+        exc = None
+    now = _status_now()
+    with _status_lock:
+        _status_active_workers = max(0, _status_active_workers - 1)
+        if _status_inflight.get(flight.key) is flight:
+            del _status_inflight[flight.key]
+        if flight.timed_out:
+            return
+        if exc is None:
+            _status_cooldown.pop(flight.key, None)
+        elif isinstance(exc, _web_git.GitStatusTimeout):
+            _record_timeout_locked(flight, now)
+
+
+def _run_status_probe(raw_path: str) -> Optional[dict[str, Any]]:
+    return _web_git.repo_status(_git_path(raw_path))
+
+
+def _resolve_waiter(waiter: asyncio.Future, cf_future: ConcurrentFuture) -> None:
+    if waiter.done():
+        return
+    try:
+        exc = cf_future.exception()
+    except ConcurrentCancelledError as err:
+        waiter.set_exception(err)
+        return
+    if exc is not None:
+        waiter.set_exception(exc)
+    else:
+        waiter.set_result(cf_future.result())
+
+
+def _waiter_for(flight: _StatusFlight, loop: asyncio.AbstractEventLoop) -> asyncio.Future:
+    waiter: asyncio.Future = loop.create_future()
+
+    def _notify(cf: ConcurrentFuture) -> None:
+        if waiter.done():
+            return
+        try:
+            loop.call_soon_threadsafe(_resolve_waiter, waiter, cf)
+        except RuntimeError:
+            pass
+
+    flight.future.add_done_callback(_notify)
+    return waiter
+
+
+def _raise_status_error(exc: BaseException) -> None:
+    if isinstance(exc, HTTPException):
+        raise exc
+    if isinstance(exc, ConfigBackendUnavailable):
+        raise HTTPException(status_code=503, detail=f"Hermes could not read its settings: {exc}") from None
+    if isinstance(exc, RuntimeError):
+        raise HTTPException(status_code=400, detail=str(exc) or "git operation failed")
+
+
 @router.get("/api/git/status")
 async def git_status_route(path: str):
-    return await _git_op(_web_git.repo_status, _git_path(path))
+    global _status_active_workers
+    key = _status_key(path)
+    now = _status_now()
+    submitted = False
+    with _status_lock:
+        existing = _status_inflight.get(key)
+        if existing is not None:
+            if existing.timed_out:
+                return None
+            flight = existing
+        else:
+            cooldown = _status_cooldown.get(key)
+            if cooldown is not None and now < cooldown[0]:
+                return None
+            if _status_active_workers >= GIT_STATUS_MAX_CONCURRENT:
+                return None
+            ctx = contextvars.copy_context()
+            cf_future = _get_status_executor().submit(ctx.run, _run_status_probe, path)
+            _status_active_workers += 1
+            flight = _StatusFlight(
+                key=key,
+                future=cf_future,
+                deadline=now + GIT_STATUS_ROUTE_TIMEOUT_S,
+            )
+            _status_inflight[key] = flight
+            submitted = True
+
+    # Register outside _status_lock: Future.add_done_callback invokes synchronously if already done.
+    if submitted:
+        flight.future.add_done_callback(lambda _f, fl=flight: _on_status_flight_done(fl))
+
+    loop = asyncio.get_running_loop()
+    waiter = _waiter_for(flight, loop)
+    remaining = max(0.0, flight.deadline - _status_now())
+    try:
+        result = await asyncio.wait_for(waiter, timeout=remaining)
+    except TimeoutError:
+        with _status_lock:
+            if flight.future.done():
+                try:
+                    exc = flight.future.exception()
+                except ConcurrentCancelledError:
+                    exc = _web_git.GitStatusTimeout("git status timed out")
+                if exc is None:
+                    res = flight.future.result()
+                    return dict(res) if isinstance(res, dict) else res
+                if not isinstance(exc, _web_git.GitStatusTimeout):
+                    _raise_status_error(exc)
+            flight.timed_out = True
+            _record_timeout_locked(flight, _status_now())
+            return None
+    except _web_git.GitStatusTimeout:
+        with _status_lock:
+            _record_timeout_locked(flight, _status_now())
+            return None
+    except (HTTPException, ConfigBackendUnavailable, RuntimeError) as exc:
+        _raise_status_error(exc)
+    return dict(result) if isinstance(result, dict) else result
 
 
 # Cached `gh auth status` for the desktop composer's GitHub suggestion pill. The gh-CLI

@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -21,13 +22,22 @@ from hermes_cli._subprocess_compat import (
     FILTER_DISCOVERY_FAILED,
     UPLOAD_PACK_ARGS,
     _git_argv0_unusable,
+    bounded_probe_run,
     harden_git_argv,
     noninteractive_git_env,
     workspace_git,
 )
 
 _GIT_TIMEOUT = 30
+_GIT_STATUS_TIMEOUT = 5.0
+_GIT_DISCOVERY_TIMEOUT_HINT_S = 1.5
 _GH_TIMEOUT = 30
+
+
+class GitStatusTimeout(Exception):
+    """Raised when a read-only ``repo_status`` probe exceeds its wall-clock budget."""
+
+
 # How much of a failed gh command's stderr rides into the surfaced error. A
 # toast can carry the informative tail; the full traceback helps nobody (#87731).
 _GH_ERR_TAIL_CHARS = 400
@@ -38,11 +48,23 @@ _COMMIT_CONTEXT_UNTRACKED_MAX = 80
 _TRUNK_BRANCHES = ("main", "master")
 
 
-def _run(argv: list[str], cwd: str, timeout: int, env: dict) -> subprocess.CompletedProcess | None:
+def _run(
+    argv: list[str], cwd: str, timeout: float, env: dict, *, raise_on_timeout: bool = False
+) -> subprocess.CompletedProcess | None:
     """Non-interactive subprocess (stdin nulled, prompts disabled): a credential prompt from
     ``fetch``/``push`` could never be answered from a REST request, so fail fast and surface
     the real auth error in the toast. None when the process could not run at all, including a
     git that is missing or is macOS's uninstalled CLT stub (launching it opens Apple's dialog)."""
+    if raise_on_timeout:
+        try:
+            proc = bounded_probe_run(
+                argv, cwd=cwd, timeout=timeout, env=env, raise_on_spawn_failure=True
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc is None:
+            raise GitStatusTimeout(f"git command timed out after {timeout:.1f}s")
+        return proc
     if _git_argv0_unusable(argv, env, cwd=cwd):
         return None
     try:
@@ -55,8 +77,10 @@ def _run(argv: list[str], cwd: str, timeout: int, env: dict) -> subprocess.Compl
         return None
 
 
-def _git_in(cwd: str, args: list[str], timeout: int, env: dict, git: str = "git") -> tuple[int, str, str]:
-    proc = _run([git, *harden_git_argv(args)], cwd, timeout, env)
+def _git_in(
+    cwd: str, args: list[str], timeout: float, env: dict, git: str = "git", *, raise_on_timeout: bool = False
+) -> tuple[int, str, str]:
+    proc = _run([git, *harden_git_argv(args)], cwd, timeout, env, raise_on_timeout=raise_on_timeout)
     if proc is None:
         return 1, "", "git invocation failed"
     return proc.returncode, proc.stdout, proc.stderr
@@ -124,8 +148,8 @@ def _origin_head(cwd: str, *, run: _GitRunner = _git) -> str:
     return _git_line(cwd, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], run=run)
 
 
-def _origin_head_abbrev(cwd: str) -> str:
-    return _git_line(cwd, ["rev-parse", "--abbrev-ref", "origin/HEAD"])
+def _origin_head_abbrev(cwd: str, *, run: _GitRunner = _git) -> str:
+    return _git_line(cwd, ["rev-parse", "--abbrev-ref", "origin/HEAD"], run=run)
 
 
 def _ref_exists(cwd: str, ref: str, *, run: _GitRunner = _git) -> bool:
@@ -148,10 +172,10 @@ def resolve_rename_path(raw: str) -> str:
     return path.split(" => ")[-1].strip()
 
 
-def _numstat(cwd: str, args: list[str]) -> dict[str, tuple[int, int]]:
+def _numstat(cwd: str, args: list[str], *, run: _GitRunner = _git) -> dict[str, tuple[int, int]]:
     """``git diff --numstat`` → {path: (added, removed)}; binary files (``-``) → 0."""
     counts: dict[str, tuple[int, int]] = {}
-    for line in _git_out(cwd, ["diff", "--numstat", *args]).splitlines():
+    for line in _git_out(cwd, ["diff", "--numstat", *args], run=run).splitlines():
         parts = line.split("\t")
         if len(parts) >= 3:
             added, removed = (0 if p == "-" else int(p or 0) for p in parts[:2])
@@ -188,14 +212,14 @@ def _branch_base(cwd: str) -> str | None:
     return next((b for b in (_git_line(cwd, ["merge-base", "HEAD", ref]) for ref in candidates) if b), None)
 
 
-def _default_branch_name(cwd: str) -> str | None:
+def _default_branch_name(cwd: str, *, run: _GitRunner = _git) -> str | None:
     """The repo's trunk name ("main"/"master"/…), preferring origin/HEAD."""
-    head = _origin_head_abbrev(cwd)
+    head = _origin_head_abbrev(cwd, run=run)
     if head and head != "origin/HEAD":
         return head.split("/", 1)[-1]
     for ref in ("refs/heads/main", "refs/heads/master",
                 "refs/remotes/origin/main", "refs/remotes/origin/master"):
-        if _ref_exists(cwd, ref):
+        if _ref_exists(cwd, ref, run=run):
             return ref.split("/")[-1]
     return None
 
@@ -242,11 +266,33 @@ def _status_letter(tag: str, xy: str) -> str:
 # ── coding rail ──────────────────────────────────────────────────────────────
 
 
-def repo_status(cwd: str) -> dict | None:
-    """Compact working-tree status for the coding rail. None on a non-repo."""
+def repo_status(cwd: str, *, timeout: float = _GIT_STATUS_TIMEOUT) -> dict | None:
+    """Compact working-tree status for the coding rail. None on a non-repo; raises
+    :class:`GitStatusTimeout` if the combined probe exceeds *timeout* seconds."""
     if not _is_dir(cwd):
         return None
-    code, raw = _status_z(cwd, "--branch")
+    started = time.monotonic()
+    deadline = started + timeout
+    guarded = workspace_git(cwd)
+    if guarded is None:
+        now = time.monotonic()
+        if now >= deadline or (now - started) >= _GIT_DISCOVERY_TIMEOUT_HINT_S:
+            raise GitStatusTimeout(f"git workspace discovery timed out after {now - started:.1f}s")
+        return None
+    git_bin, git_env = guarded
+
+    def _remaining() -> float:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise GitStatusTimeout(f"git status timed out after {timeout:.1f}s")
+        return rem
+
+    def _bounded_git(target: str, args: list[str], *, timeout: float | None = None) -> tuple[int, str, str]:
+        budget = _remaining()
+        step_timeout = min(budget, timeout) if timeout is not None else budget
+        return _git_in(target, args, step_timeout, git_env, git_bin, raise_on_timeout=True)
+
+    code, raw = _status_z(cwd, "--branch", run=_bounded_git)
     if code != 0:
         return None
 
@@ -267,12 +313,15 @@ def repo_status(cwd: str) -> dict | None:
 
     files = [_classify(tag, xy, path) for tag, xy, path in _walk_entries(raw)]
     # +/- vs HEAD, then fold in untracked insertions (`git diff HEAD` ignores them, so a
-    # new-file-only turn would read +0); bounded scan.
-    counts = _numstat(cwd, ["HEAD"]).values()
+    # new-file-only turn would read +0); bounded scan sharing the overall deadline.
+    counts = _numstat(cwd, ["HEAD"], run=_bounded_git).values()
     added = sum(a for a, _ in counts)
-    added += sum(_untracked_insertions(cwd, f["path"]) for f in files[:_UNTRACKED_SCAN_CAP] if f["untracked"])
+    for entry in files[:_UNTRACKED_SCAN_CAP]:
+        if entry["untracked"]:
+            _remaining()
+            added += _untracked_insertions(cwd, entry["path"])
     return {
-        "branch": branch, "defaultBranch": _default_branch_name(cwd), "detached": detached,
+        "branch": branch, "defaultBranch": _default_branch_name(cwd, run=_bounded_git), "detached": detached,
         "ahead": ahead, "behind": behind,
         **{flag: sum(f[flag] for f in files) for flag in ("staged", "unstaged", "untracked", "conflicted")},
         "changed": len(files), "added": added, "removed": sum(r for _, r in counts), "files": files[:200],
