@@ -74,3 +74,22 @@ it('still invalidates structural changes immediately in a mixed heartbeat frame'
     taskKey('local', 'ops', 'new-worker')
   ])
 })
+
+it('invalidates board and task (not boards count) when a heartbeat carries a note', () => {
+  const { frames } = connect()
+  const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+
+  frames[0]({
+    cursor: 13,
+    events: [
+      { id: 11, kind: 'heartbeat', task_id: 'silent', payload: null },
+      { id: 12, kind: 'heartbeat', task_id: 'blank', payload: { note: '   ' } },
+      { id: 13, kind: 'heartbeat', task_id: 'running', payload: { note: '12/35 · Running tests' } }
+    ]
+  })
+
+  expect(invalidate.mock.calls.map(([filters]) => filters?.queryKey)).toEqual([
+    boardKeyPrefix('local'),
+    taskKey('local', 'ops', 'running')
+  ])
+})

@@ -97,6 +97,7 @@ import {
   columnLabel,
   errText,
   FIELD_LABEL,
+  HeartbeatNote,
   isLockedTarget,
   lockedReason,
   PriorityGlyph,
@@ -314,6 +315,7 @@ function Card({
           {summary && (
             <span className="line-clamp-2 text-[0.6875rem] leading-snug text-(--ui-text-tertiary)">{summary}</span>
           )}
+          {arc === 'running' && <HeartbeatNote task={task} />}
           <CardFooter arc={arc} task={task} />
         </div>
       </ContextMenuTrigger>

@@ -4114,6 +4114,48 @@ def current_run_started_ats(conn: sqlite3.Connection, task_ids: Iterable[str]) -
     return {r["task_id"]: r["started_at"] for r in rows}
 
 
+def current_run_heartbeat_notes(
+    conn: sqlite3.Connection, task_ids: Iterable[str],
+) -> dict[str, tuple[str, int]]:
+    """``{task_id: (newest non-empty heartbeat note, created_at)}`` for each
+    task's active run (``tasks.current_run_id``) in one query. Bare liveness
+    heartbeats (NULL/empty payload) are skipped so the latest meaningful note
+    survives, and a fresh run starts clean because ``run_id`` changes."""
+    ids = list(task_ids)
+    if not ids:
+        return {}
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        "SELECT e.task_id AS task_id, e.payload AS payload, e.created_at AS created_at "
+        "FROM tasks t "
+        "JOIN task_events e ON e.task_id = t.id AND e.run_id = t.current_run_id "
+        f"WHERE t.id IN ({placeholders}) "
+        "  AND t.current_run_id IS NOT NULL "
+        "  AND e.kind = 'heartbeat' "
+        "  AND e.payload IS NOT NULL AND e.payload != '' "
+        "ORDER BY e.id DESC",
+        ids,
+    ).fetchall()
+    out: dict[str, tuple[str, int]] = {}
+    for r in rows:
+        tid = r["task_id"]
+        if tid in out:
+            continue
+        try:
+            payload = json.loads(r["payload"])
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        raw_note = payload.get("note")
+        if not isinstance(raw_note, str):
+            continue
+        note = " ".join(raw_note.split())
+        if note:
+            out[tid] = (note, int(r["created_at"]))
+    return out
+
+
 # --- Split modules (imported at the tail: they import this module as ``_kb``) ---
 from hermes_cli.kanban_db_boards import (
     _default_board_display_name,

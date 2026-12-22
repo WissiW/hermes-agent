@@ -13,6 +13,7 @@ import {
   profileColor,
   profileColorSoft,
   relativeTime,
+  Tip,
   useQuery
 } from '@hermes/plugin-sdk'
 import { type ReactNode, useEffect, useState } from 'react'
@@ -155,6 +156,39 @@ export function RunClock({ task }: { task: KanbanTask }) {
     <span className="shrink-0 font-medium" style={{ color: columnMeta('running').tone }}>
       {k.working} · {elapsed}
     </span>
+  )
+}
+
+const HEARTBEAT_NOTE_STALE_SECONDS = 900
+
+/** Compact live status line for a running card's latest milestone heartbeat
+ *  note (`kanban_heartbeat(note=...)`), paired with its ticking age. Dims
+ *  quietly after 15 min on the same note to flag silent retry loops. */
+export function HeartbeatNote({ task }: { task: KanbanTask }) {
+  const note = task.current_run_heartbeat_note?.trim()
+  const noteAt = task.current_run_heartbeat_note_at
+  const age = useTicking(note ? noteAt : null)
+
+  if (!note) {
+    return null
+  }
+
+  const stale = Boolean(noteAt && Date.now() / 1000 - noteAt > HEARTBEAT_NOTE_STALE_SECONDS)
+  const tip = age ? `${note} · ${age}` : note
+
+  return (
+    <Tip label={tip}>
+      <span
+        className={`flex min-w-0 items-baseline gap-1.5 text-[0.6875rem] leading-snug ${
+          stale ? 'text-(--ui-text-quaternary)' : 'text-(--ui-text-secondary)'
+        }`}
+        data-slot="kanban-heartbeat-note"
+        data-stale={stale ? 'true' : undefined}
+      >
+        <span className="min-w-0 truncate">{note}</span>
+        {age && <span className="shrink-0 font-mono text-[0.625rem] text-(--ui-text-quaternary)">{age}</span>}
+      </span>
+    </Tip>
   )
 }
 

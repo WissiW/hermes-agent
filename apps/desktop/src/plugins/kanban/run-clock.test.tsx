@@ -6,7 +6,7 @@ import { registerPluginLocales } from '@/i18n/plugin-i18n'
 
 import { en, KANBAN_LOCALES } from './i18n'
 import type { KanbanTask } from './types'
-import { RunClock } from './ui'
+import { HeartbeatNote, RunClock } from './ui'
 
 let disposeLocales: () => void
 
@@ -58,6 +58,54 @@ describe('RunClock', () => {
 
   it('renders nothing when neither timestamp is present', () => {
     const { container } = render(<RunClock task={{ id: 't1', title: 'bare', status: 'running' }} />)
+
+    expect(container.textContent).toBe('')
+  })
+})
+
+describe('HeartbeatNote', () => {
+  it('renders the current run heartbeat note and its ticking age', () => {
+    const now = Math.floor(Date.now() / 1000)
+
+    const { container } = render(
+      <HeartbeatNote
+        task={{
+          id: 't1',
+          title: 'active',
+          status: 'running',
+          current_run_heartbeat_note: '24/35 verified · Running tests',
+          current_run_heartbeat_note_at: now - 180
+        }}
+      />
+    )
+
+    expect(screen.getByText('24/35 verified · Running tests')).toBeTruthy()
+    expect(screen.getByText('3m')).toBeTruthy()
+    expect(container.querySelector('[data-slot="kanban-heartbeat-note"]')?.getAttribute('data-stale')).toBeNull()
+  })
+
+  it('marks the note stale after 15 minutes without a newer milestone', () => {
+    const now = Math.floor(Date.now() / 1000)
+
+    const { container } = render(
+      <HeartbeatNote
+        task={{
+          id: 't1',
+          title: 'looping',
+          status: 'running',
+          current_run_heartbeat_note: 'Sync tests failed · 3rd attempt',
+          current_run_heartbeat_note_at: now - 1200
+        }}
+      />
+    )
+
+    expect(container.querySelector('[data-slot="kanban-heartbeat-note"]')?.getAttribute('data-stale')).toBe('true')
+  })
+
+  it('renders nothing when the note is absent or blank', () => {
+    const { container } = render(
+      <HeartbeatNote task={{ id: 't1', title: 'quiet', status: 'running', current_run_heartbeat_note: '   ' }} />
+    )
 
     expect(container.textContent).toBe('')
   })

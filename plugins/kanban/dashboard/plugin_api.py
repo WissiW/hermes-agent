@@ -217,10 +217,13 @@ def _errors_to_500(prefix: str) -> Iterator[None]:
 BOARD_COLUMNS: list[str] = list(kanban_workflow.DEFAULT_WORKFLOW.keys())
 
 _CARD_SUMMARY_PREVIEW_CHARS = 200
+_CARD_HEARTBEAT_NOTE_CHARS = 160
 
 
 def _task_dict(task: kanban_db.Task, *, latest_summary: Optional[str] = None,
-               current_run_started_at: Optional[int] = None) -> dict[str, Any]:
+               current_run_started_at: Optional[int] = None,
+               current_run_heartbeat_note: Optional[str] = None,
+               current_run_heartbeat_note_at: Optional[int] = None) -> dict[str, Any]:
     d = asdict(task)
     # Derived age metrics so the UI can colour stale cards without client deltas.
     try:
@@ -232,6 +235,9 @@ def _task_dict(task: kanban_db.Task, *, latest_summary: Optional[str] = None,
     # Start of the current task_runs row (``tasks.started_at`` is the FIRST-EVER
     # start; after a retry the run clock must tick from the fresh run).
     d["current_run_started_at"] = current_run_started_at
+    # Latest non-empty ``kanban_heartbeat(note=...)`` recorded on the current run.
+    d["current_run_heartbeat_note"] = current_run_heartbeat_note
+    d["current_run_heartbeat_note_at"] = current_run_heartbeat_note_at
     return d
 
 
@@ -368,10 +374,18 @@ def get_board(
         # One query for the active run's start per card (avoids N+1); the run
         # clock ticks from this, not the task's first-ever start.
         run_start_map = kanban_db.current_run_started_ats(conn, [t.id for t in tasks])
+        # One query for active runs' latest non-empty heartbeat note (zero work
+        # when no card is running).
+        active_ids = [t.id for t in tasks if t.current_run_id is not None]
+        hb_note_map = kanban_db.current_run_heartbeat_notes(conn, active_ids)
         for t in tasks:
             full = summary_map.get(t.id)
-            d = _task_dict(t, latest_summary=(full[:_CARD_SUMMARY_PREVIEW_CHARS] if full else None),
-                           current_run_started_at=run_start_map.get(t.id))
+            hb_note, hb_note_at = hb_note_map.get(t.id, (None, None))
+            d = _task_dict(
+                t, latest_summary=(full[:_CARD_SUMMARY_PREVIEW_CHARS] if full else None),
+                current_run_started_at=run_start_map.get(t.id),
+                current_run_heartbeat_note=(hb_note[:_CARD_HEARTBEAT_NOTE_CHARS] if hb_note else None),
+                current_run_heartbeat_note_at=hb_note_at)
             d["link_counts"] = link_counts.get(t.id, {"parents": 0, "children": 0})
             d["comment_count"] = comment_counts.get(t.id, 0)
             d["progress"] = progress.get(t.id)  # None when the task has no children
@@ -434,9 +448,15 @@ def get_task(
             raise HTTPException(status_code=400, detail="run_state_type must be 'status' or 'outcome'")
         task = _require_task(conn, task_id)
         # Drawer returns the FULL summary (cards on /board carry a 200-char preview).
+        hb_note, hb_note_at = (
+            kanban_db.current_run_heartbeat_notes(conn, [task_id]).get(task_id, (None, None))
+            if task.current_run_id is not None else (None, None)
+        )
         task_d = _task_dict(
             task, latest_summary=kanban_db.latest_summary(conn, task_id),
-            current_run_started_at=kanban_db.current_run_started_ats(conn, [task_id]).get(task_id))
+            current_run_started_at=kanban_db.current_run_started_ats(conn, [task_id]).get(task_id),
+            current_run_heartbeat_note=hb_note,
+            current_run_heartbeat_note_at=hb_note_at)
         links = _links_for(conn, task_id)
         child_summaries = kanban_db.latest_summaries(conn, links["children"])
         children = filter(None, (kanban_db.get_task(conn, cid) for cid in links["children"]))

@@ -24,6 +24,11 @@ export interface KanbanTask {
   /** Start of the CURRENT run row; null/absent when the task has no active
    *  run (or the backend predates it) — the clock falls back to started_at. */
   current_run_started_at?: null | number
+  /** Latest non-empty `kanban_heartbeat(note=...)` on the CURRENT run;
+   *  null/absent when none was recorded on this run or backend predates it. */
+  current_run_heartbeat_note?: null | string
+  /** Epoch seconds when `current_run_heartbeat_note` was recorded. */
+  current_run_heartbeat_note_at?: null | number
   worker_pid?: null | number
   last_heartbeat_at?: null | number
   /** Typed block reason set by the backend on kanban_block (one of

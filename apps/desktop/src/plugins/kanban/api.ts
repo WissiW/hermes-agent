@@ -184,6 +184,16 @@ const routedScope = (): string => host.activeConnectionId() ?? LOCAL_SCOPE
  *  `bindApi`; sites with their own `enabled` compose it. */
 export const routedToScope = (query: { queryKey: readonly unknown[] }): boolean => query.queryKey[2] === routedScope()
 
+function isNotedHeartbeat(event: CompletionEvent): boolean {
+  if (event.kind !== 'heartbeat') {
+    return false
+  }
+
+  const note = event.payload?.note
+
+  return typeof note === 'string' && note.trim().length > 0
+}
+
 /** One live `task_events` frame → precise cache invalidation: the board, plus
  *  each touched task's detail. The polls (8s board / 4s drawer) stay as the
  *  fallback — the socket just makes the board feel instant. */
@@ -194,17 +204,22 @@ function onEventsFrame(scope: string, slug: string, data: unknown, selectedSlug 
     eventCursorByBoard.set(cursorKey(scope, slug), frame.cursor)
   }
 
-  // Heartbeats only renew worker liveness. The existing polls refresh that
-  // metadata; refetching every board and drawer per worker defeats their cadence.
-  // Advance the socket cursor above even when there is nothing to invalidate.
-  const events = frame?.events?.filter(event => event.kind !== 'heartbeat')
+  // Bare heartbeats only renew worker liveness (#160281): skip invalidation so
+  // periodic pulses never refetch the board. Heartbeats that carry a milestone
+  // `payload.note` update the card face without changing board card counts.
+  const structural = frame?.events?.filter(event => event.kind !== 'heartbeat') ?? []
+  const notedHeartbeats = frame?.events?.filter(isNotedHeartbeat) ?? []
+  const visible = structural.length || notedHeartbeats.length ? [...structural, ...notedHeartbeats] : []
 
-  if (events?.length) {
+  if (visible.length) {
     void queryClient.invalidateQueries({ queryKey: boardKeyPrefix(scope) })
-    // Any event can change a board's card count — keep the switcher badge honest.
-    void queryClient.invalidateQueries({ queryKey: boardsKey(scope) })
 
-    for (const taskId of new Set(events.map(event => event.task_id).filter(Boolean))) {
+    // Only structural events can change a board's card count.
+    if (structural.length) {
+      void queryClient.invalidateQueries({ queryKey: boardsKey(scope) })
+    }
+
+    for (const taskId of new Set(visible.map(event => event.task_id).filter(Boolean))) {
       void queryClient.invalidateQueries({ queryKey: taskKey(scope, slug, taskId!) })
 
       if (selectedSlug !== slug) {
