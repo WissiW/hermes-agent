@@ -67,28 +67,10 @@ _CLONE_TIMEOUT_HINT = "On a slow connection, raise plugins.clone_timeout_seconds
 
 def _resolve_git_executable() -> Optional[str]:
     """The git plugin operations run: PM's pinned git, then PATH, then the usual install dirs
-    (``PATH`` may be minimal)."""
-    from hermes_cli.boot_bootstrap import _git_binary
+    (``PATH`` may be minimal), skipping binaries previously refused by the OS."""
+    from hermes_cli.boot_bootstrap import _git_binary_candidates
 
-    found = _git_binary()
-    if found:
-        return found
-    if os.name == "nt":
-        roots = [
-            os.environ.get("ProgramFiles", r"C:\Program Files"),
-            os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
-        ]
-        local = os.environ.get("LOCALAPPDATA", "")
-        if local:
-            roots.append(os.path.join(local, "Programs"))
-        candidates = [os.path.join(r, "Git", sub, "git.exe") for r in roots for sub in ("cmd", "bin")]
-    else:
-        candidates = ["/usr/bin/git", "/usr/local/bin/git", "/bin/git"]
-    # _git_binary refused macOS's uninstalled CLT stub (it opens Apple's install dialog when
-    # launched); /usr/bin/git is that stub, so the fallback asks the same question.
-    from hermes_platform.resolver.git import is_usable_git_executable
-
-    return next((c for c in candidates if c and os.path.isfile(c) and is_usable_git_executable(c)), None)
+    return next(_git_binary_candidates(include_known_paths=True), None)
 
 
 class PluginOperationError(Exception):

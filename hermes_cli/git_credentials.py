@@ -37,7 +37,7 @@ import urllib.parse
 from typing import Iterator, Mapping, Optional
 
 from hermes_cli._subprocess_compat import noninteractive_git_env, windows_hide_flags
-from hermes_platform.resolver.git import resolve_usable_git
+from hermes_platform.resolver.git import iter_usable_git_candidates, resolve_usable_git
 
 logger = logging.getLogger(__name__)
 
@@ -142,9 +142,18 @@ def _credential_fill(url: str) -> Optional[tuple[str, str]]:
     if lookup is None:
         return None
     origin, lookup_url = lookup
-    git = resolve_usable_git()
-    if not git:
-        return None
+    from hermes_cli.boot_bootstrap import (
+        _is_git_binary_blocked,
+        _is_git_launch_blocked,
+        _mark_git_binary_blocked,
+    )
+
+    candidates = [c for c in iter_usable_git_candidates(include_known_paths=True) if not _is_git_binary_blocked(c)]
+    if not candidates:
+        fallback = resolve_usable_git()
+        if not fallback or _is_git_binary_blocked(fallback):
+            return None
+        candidates = [fallback]
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GCM_INTERACTIVE"] = "Never"
@@ -152,15 +161,25 @@ def _credential_fill(url: str) -> Optional[tuple[str, str]]:
     env.pop("GIT_ASKPASS", None)
     env.pop("SSH_ASKPASS", None)
     request = f"url={lookup_url}\n\n"
-    try:
-        result = subprocess.run(
-            [git, "-c", "core.askPass=", "credential", "fill"], input=request, capture_output=True,
-            text=True, encoding="utf-8", errors="replace", timeout=15, env=env,
-            creationflags=windows_hide_flags(), check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.debug("git credential fill failed for %s: %s", origin, exc)
-        return None
-    if result.returncode != 0:
+    result = None
+    for git in candidates:
+        try:
+            result = subprocess.run(
+                [git, "-c", "core.askPass=", "credential", "fill"], input=request, capture_output=True,
+                text=True, encoding="utf-8", errors="replace", timeout=15, env=env,
+                creationflags=windows_hide_flags(), check=False)
+            break
+        except OSError as exc:
+            if _is_git_launch_blocked(exc):
+                _mark_git_binary_blocked(git, exc)
+                logger.debug("git credential fill binary %s blocked (%s); trying fallback", git, exc)
+                continue
+            logger.debug("git credential fill failed for %s: %s", origin, exc)
+            return None
+        except subprocess.TimeoutExpired as exc:
+            logger.debug("git credential fill failed for %s: %s", origin, exc)
+            return None
+    if result is None or result.returncode != 0:
         return None
     fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
     if not fields.get("password"):

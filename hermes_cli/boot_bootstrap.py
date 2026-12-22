@@ -16,12 +16,15 @@ is gone does this revision's maintenance.
 from __future__ import annotations
 
 from pm.environments import install_state_dir
+import errno
 import json
 import logging
 import os
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -35,6 +38,111 @@ LOCK_STALE_SECONDS = 600
 # current identity
 # ---------------------------------------------------------------------------
 
+_WIN_GIT_LAUNCH_BLOCK_ERRORS = frozenset({5, 225, 1260, 1920, 4551})
+_BLOCKED_GIT_LOCK = threading.Lock()
+_BLOCKED_GIT_BINARIES: dict[tuple[str, int, int], str] = {}
+
+
+def _git_path_key(path: str) -> str:
+    try:
+        resolved = os.path.realpath(path)
+    except OSError:
+        resolved = os.path.normpath(path)
+    return os.path.normcase(resolved)
+
+
+def _git_fingerprint(path: str) -> tuple[str, int, int]:
+    key = _git_path_key(path)
+    try:
+        st = os.stat(path)
+        return (key, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return (key, 0, 0)
+
+
+def _is_git_launch_blocked(exc: OSError, *, cwd: Path | str | None = None) -> bool:
+    """True when the OS refused to launch the git binary (e.g. Windows WinError 5 / EDR / WDAC).
+
+    Excludes POSIX ``chdir(cwd)`` failures where CPython sets ``exc.filename`` to *cwd*.
+    """
+    if cwd is not None and exc.filename:
+        try:
+            if _git_path_key(os.fspath(exc.filename)) == _git_path_key(os.fspath(cwd)):
+                return False
+        except TypeError:
+            pass
+    if isinstance(exc, PermissionError):
+        return True
+    winerr = getattr(exc, "winerror", None)
+    if isinstance(winerr, int) and winerr in _WIN_GIT_LAUNCH_BLOCK_ERRORS:
+        return True
+    return os.name != "nt" and exc.errno in (errno.EACCES, errno.ENOEXEC)
+
+
+def _mark_git_binary_blocked(path: str, exc: OSError) -> None:
+    fp = _git_fingerprint(path)
+    with _BLOCKED_GIT_LOCK:
+        _BLOCKED_GIT_BINARIES[fp] = str(exc)
+
+
+def _unmark_git_binary_blocked(path: str) -> None:
+    fp = _git_fingerprint(path)
+    with _BLOCKED_GIT_LOCK:
+        _BLOCKED_GIT_BINARIES.pop(fp, None)
+
+
+def _is_git_binary_blocked(path: str) -> bool:
+    fp = _git_fingerprint(path)
+    with _BLOCKED_GIT_LOCK:
+        return fp in _BLOCKED_GIT_BINARIES
+
+
+def _clear_blocked_git_binaries() -> None:
+    with _BLOCKED_GIT_LOCK:
+        _BLOCKED_GIT_BINARIES.clear()
+
+
+def _git_binary_candidates(*, include_known_paths: bool = False) -> Iterator[str]:
+    """Lazily yield deduplicated git candidates (PM pin first, then PATH, optionally known dirs),
+    skipping binaries previously refused by the OS in this process (fingerprint-keyed so a
+    repaired/replaced binary is retried automatically)."""
+    seen: set[str] = set()
+
+    def _accept(path: str | None) -> bool:
+        if not path:
+            return False
+        fp = _git_fingerprint(path)
+        key = fp[0]
+        if key in seen:
+            return False
+        with _BLOCKED_GIT_LOCK:
+            if fp in _BLOCKED_GIT_BINARIES:
+                return False
+        seen.add(key)
+        return True
+
+    try:
+        from pm import installed_package
+
+        installed = installed_package("git")
+        if installed is not None and installed.binary is not None:
+            pinned = str(installed.binary)
+            if _accept(pinned):
+                yield pinned
+    except Exception as exc:
+        logger.debug("pm git lookup failed: %s", exc, exc_info=True)
+    try:
+        from hermes_platform.resolver.git import iter_usable_git_candidates
+    except ModuleNotFoundError as exc:
+        if exc.name and exc.name.split(".", 1)[0] == "hermes_platform":
+            return
+        raise
+
+    for found in iter_usable_git_candidates(include_known_paths=include_known_paths):
+        if _accept(found):
+            yield found
+
+
 def read_git_head(root: Path) -> str | None:
     """The commit SHA of the checkout at ``root``.
 
@@ -47,23 +155,28 @@ def read_git_head(root: Path) -> str | None:
     Cost: one ~10ms subprocess. Only checkouts pay it — a sealed tree
     reads its stamp and never gets here — and it happens once per boot.
     """
-    git = _git_binary()
-    if git is None:
-        return None
-    try:
-        out = subprocess.run(
-            [git, "-C", str(root), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True, encoding="utf-8", errors="replace",
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if out.returncode != 0:
-        return None
-    sha = out.stdout.strip()
-    return sha if len(sha) >= 7 else None
+    for git in _git_binary_candidates(include_known_paths=False):
+        try:
+            out = subprocess.run(
+                [git, "-C", str(root), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True, encoding="utf-8", errors="replace",
+                timeout=10,
+                check=False,
+            )
+        except OSError as exc:
+            if _is_git_launch_blocked(exc):
+                _mark_git_binary_blocked(git, exc)
+                logger.debug("git binary %s blocked during read_git_head (%s); trying fallback", git, exc)
+                continue
+            return None
+        except subprocess.SubprocessError:
+            return None
+        if out.returncode != 0:
+            return None
+        sha = out.stdout.strip()
+        return sha if len(sha) >= 7 else None
+    return None
 
 
 def _git_binary() -> str | None:
@@ -75,22 +188,7 @@ def _git_binary() -> str | None:
     is loaded early enough that a module-level import would widen the
     boot import graph for a lookup most platforms answer from PATH.
     """
-    try:
-        from pm import installed_package
-
-        installed = installed_package("git")
-        if installed is not None and installed.binary is not None:
-            return str(installed.binary)
-    except Exception as exc:
-        logger.debug("pm git lookup failed: %s", exc)
-    try:
-        from hermes_platform.resolver.git import resolve_usable_git
-    except ModuleNotFoundError as exc:
-        if exc.name and exc.name.split(".", 1)[0] == "hermes_platform":
-            return None
-        raise
-
-    return resolve_usable_git()
+    return next(_git_binary_candidates(include_known_paths=False), None)
 
 
 def current_install_identity(project_root: Path) -> str | None:

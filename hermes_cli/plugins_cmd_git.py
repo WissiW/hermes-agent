@@ -8,6 +8,7 @@ imported late here, never at module level).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import subprocess
@@ -20,6 +21,8 @@ from typing import Callable, Optional
 from hermes_cli._subprocess_compat import noninteractive_git_env
 from hermes_constants import get_hermes_home
 from utils import atomic_write_text
+
+logger = logging.getLogger(__name__)
 
 
 def _pc():
@@ -152,7 +155,7 @@ def _git_resolve_commit(repo: Path, git_exe: str, revision: str) -> str:
         result = _pc()._run_plugin_git(
             git_exe, repo, "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}", timeout=15,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired, _pc().PluginOperationError):
         return revision
     resolved = result.stdout.strip().lower()
     return resolved if result.returncode == 0 and resolved else revision
@@ -263,15 +266,71 @@ def _run_plugin_git(
 ) -> subprocess.CompletedProcess:
     """Run one git command inside a plugin checkout (non-interactive). *auth_url* names the remote
     a network verb talks to; it runs anonymously first and a stored user credential for that host
-    is attached only when the remote refuses anonymous access (private repos)."""
+    is attached only when the remote refuses anonymous access (private repos).
+
+    When the OS refuses to launch *git_exe* (e.g. Windows WinError 5 on a bundled git under
+    managed AV/EDR), remembers that path for this process and falls back to the next usable git
+    candidate before surfacing a clear PluginOperationError.
+    """
+    from hermes_cli.boot_bootstrap import (
+        _git_binary_candidates,
+        _git_path_key,
+        _is_git_binary_blocked,
+        _is_git_launch_blocked,
+        _mark_git_binary_blocked,
+        _unmark_git_binary_blocked,
+    )
     from hermes_cli.git_credentials import run_git_with_credential_fallback
     from hermes_cli.update_custody import GIT_NO_DETACH
 
-    # Fetches (including lazy ones during checkout) must not leave a repack writing
-    # into a staging or preview clone after its caller starts removing it.
-    return run_git_with_credential_fallback(
-        [git_exe, *GIT_NO_DETACH, *args], auth_url, env=noninteractive_git_env(), capture_output=True, text=True,
-        encoding='utf-8', errors='replace', timeout=timeout, cwd=str(target))
+    def _invoke(candidate: str) -> subprocess.CompletedProcess:
+        # Fetches (including lazy ones during checkout) must not leave a repack writing
+        # into a staging or preview clone after its caller starts removing it.
+        return run_git_with_credential_fallback(
+            [candidate, *GIT_NO_DETACH, *args], auth_url, env=noninteractive_git_env(), capture_output=True, text=True,
+            encoding='utf-8', errors='replace', timeout=timeout, cwd=str(target))
+
+    initial = git_exe
+    retrying_blocked = False
+    if _is_git_binary_blocked(git_exe):
+        alt = next(_git_binary_candidates(include_known_paths=True), None)
+        if alt is not None:
+            initial = alt
+        else:
+            retrying_blocked = True
+
+    try:
+        result = _invoke(initial)
+        if retrying_blocked:
+            _unmark_git_binary_blocked(initial)
+        return result
+    except OSError as exc:
+        if not _is_git_launch_blocked(exc, cwd=target) or not target.is_dir():
+            raise
+        _mark_git_binary_blocked(initial, exc)
+        logger.warning("Git binary %s could not be started (%s); trying fallback candidates", initial, exc)
+        tried = [git_exe, initial] if _git_path_key(initial) != _git_path_key(git_exe) else [initial]
+        tried_keys = {_git_path_key(p) for p in tried}
+        last_exc: OSError = exc
+        for fallback in _git_binary_candidates(include_known_paths=True):
+            key = _git_path_key(fallback)
+            if key in tried_keys:
+                continue
+            tried_keys.add(key)
+            tried.append(fallback)
+            try:
+                return _invoke(fallback)
+            except OSError as fb_exc:
+                if not _is_git_launch_blocked(fb_exc, cwd=target):
+                    raise
+                _mark_git_binary_blocked(fallback, fb_exc)
+                logger.warning("Fallback git binary %s could not be started (%s)", fallback, fb_exc)
+                last_exc = fb_exc
+        raise _pc().PluginOperationError(
+            f"Git could not be started (access denied: {last_exc}). Tried: {', '.join(tried)}. "
+            "Install Git for Windows or allow one of these git binaries in your endpoint security policy.",
+            failure_class="git_missing",
+        ) from last_exc
 
 
 def _stash_ref(git_exe: str, target: Path) -> str:
@@ -396,6 +455,8 @@ def _git_pull_plugin_dir(target: Path) -> tuple[bool, str]:
             "were NOT re-applied. They are preserved in git stash — inspect "
             "with `git stash show -p` and re-apply with "
             f"`git stash pop` inside {target}.")
+    except _pc().PluginOperationError as exc:
+        return False, str(exc)
     except FileNotFoundError:
         return False, "git is not installed or not in PATH."
     except subprocess.TimeoutExpired:

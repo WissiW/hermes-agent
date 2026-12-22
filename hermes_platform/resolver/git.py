@@ -16,7 +16,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Callable, Literal, Mapping
+from typing import Callable, Iterator, Literal, Mapping
 
 from hermes_platform.resolver.core import ABSENT, LookupContext, locate_command
 
@@ -261,6 +261,127 @@ def inspect_git(
     ):
         return GitResolution(hit, "usable", hit)
     return GitResolution(None, "clt_stub", hit)
+
+
+_WINDOWS_GIT_EXTS = frozenset({".exe", ".com"})
+
+
+def _known_git_paths(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Standard Git installation paths used as a fallback when PATH is minimal or blocked."""
+    source = os.environ if env is None else env
+    if os.name == "nt":
+        _, pf = _env_lookup(source, "ProgramFiles", case_insensitive=True)
+        _, pf86 = _env_lookup(source, "ProgramFiles(x86)", case_insensitive=True)
+        _, local = _env_lookup(source, "LOCALAPPDATA", case_insensitive=True)
+        raw_roots = [pf or r"C:\Program Files", pf86 or r"C:\Program Files (x86)"]
+        if local:
+            raw_roots.append(os.path.join(local, "Programs"))
+        roots = [r for r in raw_roots if r and os.path.isabs(r)]
+        return tuple(os.path.join(root, "Git", sub, "git.exe") for root in roots for sub in ("cmd", "bin"))
+    return ("/usr/bin/git", "/usr/local/bin/git", "/bin/git")
+
+
+def _path_dedupe_key(path: str) -> str:
+    try:
+        resolved = os.path.realpath(path)
+    except OSError:
+        resolved = os.path.normpath(path)
+    return os.path.normcase(resolved)
+
+
+def _iter_windows_path_git_candidates(path: str, pathext: str | None) -> Iterator[str]:
+    raw_exts = pathext if pathext is not None else os.environ.get("PATHEXT", ".COM;.EXE")
+    exts: list[str] = []
+    for raw in raw_exts.split(os.pathsep):
+        cleaned_ext = raw.strip().lower()
+        if not cleaned_ext:
+            continue
+        dotted = cleaned_ext if cleaned_ext.startswith(".") else f".{cleaned_ext}"
+        if dotted in _WINDOWS_GIT_EXTS and dotted not in exts:
+            exts.append(dotted)
+    if not exts:
+        exts = [".exe", ".com"]
+    for entry in path.split(os.pathsep):
+        cleaned = entry.strip().strip('"')
+        # Skip empty and relative entries (e.g. ".") to avoid CWD binary planting on Windows.
+        if not cleaned or not os.path.isabs(cleaned):
+            continue
+        for ext in exts:
+            candidate = os.path.join(cleaned, f"git{ext}")
+            if os.path.isfile(candidate):
+                yield candidate
+
+
+def _iter_posix_path_git_candidates(path: str, cwd: str | os.PathLike[str] | None) -> Iterator[str]:
+    for entry in path.split(os.pathsep):
+        if cwd is not None:
+            candidate = os.path.join(os.fspath(cwd), entry, "git")
+        elif entry and os.path.isabs(entry):
+            candidate = os.path.join(entry, "git")
+        else:
+            continue
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            yield candidate
+
+
+def _iter_path_git_candidates(
+    env: Mapping[str, str] | None,
+    cwd: str | os.PathLike[str] | None,
+) -> Iterator[str]:
+    """Lazily yield every ``git`` executable across *env*'s effective PATH, in PATH order (no spawn)."""
+    ctx = _lookup_context_for_env(env)
+    path = ctx.effective_path()
+    if path is None:
+        path = os.environ.get("PATH", "" if os.name == "nt" else os.defpath)
+    if not path:
+        return
+    if os.name == "nt":
+        yield from _iter_windows_path_git_candidates(path, ctx.pathext)
+    else:
+        yield from _iter_posix_path_git_candidates(path, cwd)
+
+
+def iter_usable_git_candidates(
+    env: Mapping[str, str] | None = None,
+    *,
+    cwd: str | os.PathLike[str] | None = None,
+    include_known_paths: bool = False,
+    cached: bool = True,
+    platform: str | None = None,
+    apple_stub_path: str = APPLE_GIT_STUB,
+    developer_dir_probe: Callable[[Mapping[str, str] | None], str] | None = None,
+    cache: _CltGitCache | None = None,
+    now_fn: Callable[[], float] = time.monotonic,
+) -> Iterator[str]:
+    """Lazily yield deduplicated usable ``git`` paths on *env*'s PATH (and optional known dirs), in order."""
+    seen: set[str] = set()
+
+    def _sources() -> Iterator[str]:
+        yield from _iter_path_git_candidates(env, cwd)
+        if include_known_paths:
+            for candidate in _known_git_paths(env):
+                if not candidate or not os.path.isfile(candidate):
+                    continue
+                if os.name != "nt" and not os.access(candidate, os.X_OK):
+                    continue
+                yield candidate
+
+    for candidate in _sources():
+        key = _path_dedupe_key(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        if is_usable_git_executable(
+            candidate,
+            env,
+            cached=cached,
+            platform=platform,
+            apple_stub_path=apple_stub_path,
+            developer_dir_probe=developer_dir_probe,
+            cache=cache,
+            now_fn=now_fn,
+        ):
+            yield candidate
 
 
 def resolve_usable_git(
